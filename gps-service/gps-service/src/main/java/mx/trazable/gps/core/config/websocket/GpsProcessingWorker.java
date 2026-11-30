@@ -4,27 +4,25 @@ import jakarta.annotation.PostConstruct;
 import jakarta.annotation.PreDestroy;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.log4j.Log4j2;
+import mx.trazable.gps.core.config.PlateUtils;
 import mx.trazable.gps.core.config.sse.GpsSseBroadcaster;
 import mx.trazable.gps.core.config.websocket.records.GpsQueuedPulse;
+import mx.trazable.gps.model.ActiveGpsTracking;
+import mx.trazable.gps.service.GpsActiveTrackingService;
+import mx.trazable.gps.service.GpsGeofenceService;
 import mx.trazable.gps.service.GpsGeoFilterService;
 import mx.trazable.gps.service.GpsPersistenceService;
 import org.springframework.stereotype.Component;
 
+import java.time.Instant;
 import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 
-/**
- * Procesa los pulsos GPS recibidos desde la cola.
- * <p>
- * Responsabilidades:
- * - Consumir lotes de hasta 100 pulsos.
- * - Depurar coordenadas repetidas por placa.
- * - Guardar los registros aceptados en PostgreSQL.
- * - Confirmar las posiciones después de persistir.
- * - Reintentar el lote cuando ocurre un error.
- * - Esperar durante el apagado para procesar pendientes.
- */
 @Component
 @Log4j2
 @RequiredArgsConstructor
@@ -38,9 +36,12 @@ public class GpsProcessingWorker {
     private final GpsIngestionService ingestionService;
     private final GpsPersistenceService persistenceService;
     private final GpsGeoFilterService geoFilterService;
+    private final GpsGeofenceService geofenceService;
+    private final GpsActiveTrackingService activeTrackingService;
     private final GpsSseBroadcaster sseBroadcaster;
 
     private volatile boolean running = true;
+
     private Thread worker;
 
     @PostConstruct
@@ -55,6 +56,7 @@ public class GpsProcessingWorker {
     private void process() {
 
         List<GpsQueuedPulse> pendingBatch = null;
+
         int retries = 0;
 
         while (running
@@ -63,7 +65,6 @@ public class GpsProcessingWorker {
 
             try {
 
-                // Obtener un nuevo lote solo si no hay uno pendiente.
                 if (pendingBatch == null) {
 
                     GpsQueuedPulse first = ingestionService
@@ -81,33 +82,139 @@ public class GpsProcessingWorker {
                             .drainTo(pendingBatch, BATCH_SIZE - 1);
                 }
 
-                // Filtrar por placa, distancia y tiempo.
-                List<GpsQueuedPulse> filteredBatch =
-                        geoFilterService.filterBatch(pendingBatch);
+                // Detectar llegadas antes del filtro de desplazamiento.
+                Map<Integer, ActiveGpsTracking> arrivals = new HashMap<>();
 
-                // Persistir únicamente los registros aceptados.
+                Set<GpsQueuedPulse> forcedPulses = new HashSet<>();
+
+                Map<String, Instant> latestInBatch = new HashMap<>();
+
+                List<GpsQueuedPulse> eligibleBatch = new ArrayList<>();
+
+                for (GpsQueuedPulse item : pendingBatch) {
+
+                    var pulse = item.pulse();
+
+                    ActiveGpsTracking current =
+                            activeTrackingService.getByPlate(
+                                    item.identity().orgId(),
+                                    pulse.plate()
+                            );
+
+                    // Descartar pulsos de seguimientos que ya no están activos.
+                    if (current == null ||
+                            !current.appointmentId().equals(
+                                    pulse.appointmentId()
+                            )) {
+                        continue;
+                    }
+
+                    // No procesar pulsos posteriores a una llegada
+                    // detectada dentro del mismo lote.
+                    if (arrivals.containsKey(current.trackingId())) {
+                        continue;
+                    }
+
+                    eligibleBatch.add(item);
+
+                    String key = item.identity().orgId()
+                            + ":"
+                            + PlateUtils.normalize(pulse.plate());
+
+                    Instant previous = latestInBatch.get(key);
+
+                    boolean latest = previous == null ||
+                            pulse.instant().isAfter(previous);
+
+                    if (latest) {
+                        latestInBatch.put(key, pulse.instant());
+                    }
+
+                    if (!latest || !geoFilterService.isLatest(item)) {
+                        continue;
+                    }
+
+                    ActiveGpsTracking arrival =
+                            geofenceService.detectArrival(item);
+
+                    if (arrival == null) {
+                        continue;
+                    }
+
+                    arrivals.put(arrival.trackingId(), arrival);
+                    forcedPulses.add(item);
+                }
+
+                // Aplicar filtro conservando los pulsos de llegada.
+                List<GpsQueuedPulse> filteredBatch =
+                        geoFilterService.filterBatch(
+                                eligibleBatch,
+                                forcedPulses
+                        );
+
+                List<ActiveGpsTracking> finished = List.of();
+
                 if (!filteredBatch.isEmpty()) {
 
-                    persistenceService.saveBatch(filteredBatch);
+                    // Persistir pulsos y finalizar seguimientos
+                    // dentro de una misma transacción.
+                    finished = persistenceService.saveBatch(
+                            filteredBatch,
+                            arrivals.values()
+                    );
+                }
 
-                    // Actualizar caché después del guardado exitoso.
+                int received = pendingBatch.size();
+
+                // La transacción ya terminó correctamente.
+                // No volver a persistir este lote.
+                pendingBatch = null;
+                retries = 0;
+
+                try {
+
                     geoFilterService.confirmBatch(filteredBatch);
 
-                    // NUEVO: Emitir en tiempo real al dasboard conectado via SSE
-                    sseBroadcaster.broadcast(filteredBatch);
+                } catch (Exception e) {
+
+                    log.error("GPS CACHE CONFIRM ERROR", e);
+                }
+
+                // Retirar seguimientos después del commit.
+                for (ActiveGpsTracking tracking : finished) {
+
+                    activeTrackingService.remove(tracking);
+
+                    log.info(
+                            "GPS TRACKING FINISHED | tracking={} | appointment={} | plate={} | org={}",
+                            tracking.trackingId(),
+                            tracking.appointmentId(),
+                            tracking.plate(),
+                            tracking.orgId()
+                    );
+                }
+
+                // Si SSE falla, no volver a guardar los pulsos.
+                if (!filteredBatch.isEmpty()) {
+
+                    try {
+
+                        sseBroadcaster.broadcast(filteredBatch);
+
+                    } catch (Exception e) {
+
+                        log.error("GPS SSE BROADCAST ERROR", e);
+                    }
                 }
 
                 log.info(
-                        "GPS FILTER | received={} | saved={} | discarded={} | queue={}",
-                        pendingBatch.size(),
+                        "GPS FILTER | received={} | saved={} | discarded={} | finished={} | queue={}",
+                        received,
                         filteredBatch.size(),
-                        pendingBatch.size() - filteredBatch.size(),
+                        received - filteredBatch.size(),
+                        finished.size(),
                         ingestionService.getQueueSize()
                 );
-
-                // El lote ya fue procesado correctamente.
-                pendingBatch = null;
-                retries = 0;
 
             } catch (InterruptedException e) {
 
@@ -133,9 +240,11 @@ public class GpsProcessingWorker {
                 );
 
                 try {
+
                     Thread.sleep(delay);
 
                 } catch (InterruptedException interrupted) {
+
                     Thread.currentThread().interrupt();
                     break;
                 }
@@ -143,6 +252,7 @@ public class GpsProcessingWorker {
         }
 
         if (pendingBatch != null) {
+
             log.error(
                     "GPS UNSAVED RECORDS | count={}",
                     pendingBatch.size()
@@ -166,6 +276,7 @@ public class GpsProcessingWorker {
             worker.join(SHUTDOWN_TIMEOUT_MS);
 
             if (worker.isAlive()) {
+
                 log.warn("GPS WORKER SHUTDOWN TIMEOUT");
                 worker.interrupt();
             }

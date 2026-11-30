@@ -2,6 +2,7 @@ package mx.trazable.gps.service;
 
 import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
+import mx.trazable.gps.core.config.GpsDistanceUtils;
 import mx.trazable.gps.core.config.PlateUtils;
 import mx.trazable.gps.core.config.websocket.records.GpsQueuedPulse;
 import mx.trazable.gps.model.GpsPulseDTO;
@@ -12,26 +13,16 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 
-/**
- * Filtra las coordenadas GPS por organización y placa.
- * <p>
- * Evita guardar ubicaciones repetidas o muy cercanas.
- * Conserva eventos importantes y actualiza la última
- * ubicación únicamente después de persistir en PostgreSQL.
- * <p>
- * Utiliza Caffeine para limitar el consumo de memoria.
- */
 @Service
 public class GpsGeoFilterService {
 
     private static final double MIN_DISTANCE_METERS = 15.0;
     private static final long MAX_INTERVAL_SECONDS = 60;
-    private static final double EARTH_RADIUS_METERS = 6_371_000;
 
     private final Cache<String, LastGpsPosition> lastAccepted =
             Caffeine.newBuilder()
@@ -39,11 +30,13 @@ public class GpsGeoFilterService {
                     .expireAfterAccess(30, TimeUnit.MINUTES)
                     .build();
 
-    /**
-     * Evalúa los pulsos de un lote sin modificar
-     * las posiciones confirmadas en memoria.
-     */
     public List<GpsQueuedPulse> filterBatch(List<GpsQueuedPulse> batch) {
+        return filterBatch(batch, Set.of());
+    }
+
+    public List<GpsQueuedPulse> filterBatch(
+            List<GpsQueuedPulse> batch,
+            Set<GpsQueuedPulse> forcedPulses) {
 
         Map<String, LastGpsPosition> pending = new HashMap<>();
         List<GpsQueuedPulse> accepted = new ArrayList<>();
@@ -58,7 +51,9 @@ public class GpsGeoFilterService {
 
             GpsPulseDTO current = item.pulse();
 
-            if (!shouldSave(current, previous)) {
+            boolean forced = forcedPulses.contains(item);
+
+            if (!forced && !shouldSave(current, previous)) {
                 continue;
             }
 
@@ -74,15 +69,12 @@ public class GpsGeoFilterService {
         return accepted;
     }
 
-    /**
-     * Confirma las posiciones únicamente después
-     * de guardar correctamente el lote en PostgreSQL.
-     */
     public void confirmBatch(List<GpsQueuedPulse> savedBatch) {
 
         for (GpsQueuedPulse item : savedBatch) {
 
             String key = key(item);
+
             LastGpsPosition current = toPosition(item.pulse());
 
             lastAccepted.asMap().compute(key, (k, previous) -> {
@@ -97,29 +89,30 @@ public class GpsGeoFilterService {
         }
     }
 
-    /**
-     * Determina si una coordenada merece almacenarse.
-     */
+    public boolean isLatest(GpsQueuedPulse item) {
+
+        LastGpsPosition previous = lastAccepted.getIfPresent(key(item));
+
+        return previous == null ||
+                item.pulse().instant().isAfter(previous.instant());
+    }
+
     private boolean shouldSave(
             GpsPulseDTO current,
             LastGpsPosition previous) {
 
-        // Conservar todos los eventos especiales.
         if (!"LOCATION".equalsIgnoreCase(current.type())) {
             return true;
         }
 
-        // Primera ubicación de la placa.
         if (previous == null) {
             return true;
         }
 
-        // Descartar ubicaciones antiguas o repetidas.
         if (!current.instant().isAfter(previous.instant())) {
             return false;
         }
 
-        // Conservar cambios importantes.
         if (!Objects.equals(
                 current.appointmentId(),
                 previous.appointmentId()
@@ -135,7 +128,7 @@ public class GpsGeoFilterService {
                 current.instant()
         ).getSeconds();
 
-        double distance = calculateDistance(
+        double distance = GpsDistanceUtils.calculateDistance(
                 previous.latitude(),
                 previous.longitude(),
                 current.latitude().doubleValue(),
@@ -146,17 +139,13 @@ public class GpsGeoFilterService {
                 || elapsed >= MAX_INTERVAL_SECONDS;
     }
 
-    /**
-     * Genera una clave única por organización y placa.
-     */
     private String key(GpsQueuedPulse item) {
-        return item.identity().orgId() + ":" + PlateUtils.normalize(item.pulse().plate());
+
+        return item.identity().orgId()
+                + ":"
+                + PlateUtils.normalize(item.pulse().plate());
     }
 
-    /**
-     * Convierte un pulso a una representación ligera
-     * para reducir el consumo de memoria.
-     */
     private LastGpsPosition toPosition(GpsPulseDTO pulse) {
 
         return new LastGpsPosition(
@@ -168,34 +157,6 @@ public class GpsGeoFilterService {
         );
     }
 
-    /**
-     * Calcula la distancia entre coordenadas en metros
-     * utilizando la fórmula de Haversine.
-     */
-    private double calculateDistance(
-            double lat1,
-            double lon1,
-            double lat2,
-            double lon2) {
-
-        double latDiff = Math.toRadians(lat2 - lat1);
-        double lonDiff = Math.toRadians(lon2 - lon1);
-
-        double a = Math.pow(Math.sin(latDiff / 2), 2)
-                + Math.cos(Math.toRadians(lat1))
-                * Math.cos(Math.toRadians(lat2))
-                * Math.pow(Math.sin(lonDiff / 2), 2);
-
-        a = Math.max(0.0, Math.min(1.0, a));
-
-        return EARTH_RADIUS_METERS * 2
-                * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
-    }
-
-    /**
-     * Representa únicamente los datos necesarios
-     * para comparar la última ubicación de una placa.
-     */
     private record LastGpsPosition(
             double latitude,
             double longitude,
