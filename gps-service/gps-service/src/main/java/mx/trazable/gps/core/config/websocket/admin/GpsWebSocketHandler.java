@@ -10,50 +10,52 @@ import mx.trazable.gps.core.config.websocket.records.GpsIdentity;
 import mx.trazable.gps.model.ActiveGpsTracking;
 import mx.trazable.gps.model.GpsPulseDTO;
 import mx.trazable.gps.service.GpsActiveTrackingService;
+import mx.trazable.gps.service.GpsPulsePresenceService;
 import org.springframework.stereotype.Component;
 import org.springframework.web.socket.*;
 import org.springframework.web.socket.handler.TextWebSocketHandler;
 import tools.jackson.databind.ObjectMapper;
 
 import java.math.BigDecimal;
-import java.util.Locale;
 import java.util.concurrent.TimeUnit;
 
-/**
- * Gestiona la recepción de pulsos GPS mediante WebSocket.
- * <p>
- * Responsabilidades:
- * - Validar la identidad de la conexión.
- * - Convertir y validar los mensajes JSON.
- * - Limitar la recepción a un pulso cada 3 segundos por placa.
- * - Enviar los pulsos aceptados a la cola de procesamiento.
- * - Administrar la conexión y desconexión de los clientes.
- * <p>
- * El control de frecuencia utiliza una caché con expiración
- * para evitar crecimiento indefinido de memoria.
- */
 @Component
 @Log4j2
 @RequiredArgsConstructor
 public class GpsWebSocketHandler extends TextWebSocketHandler {
 
-    private static final long MIN_INTERVAL_MS = 3_000;
+    private static final long MIN_INTERVAL_NANOS =
+            TimeUnit.SECONDS.toNanos(3);
 
+    private static final BigDecimal MIN_LATITUDE =
+            BigDecimal.valueOf(-90);
+
+    private static final BigDecimal MAX_LATITUDE =
+            BigDecimal.valueOf(90);
+
+    private static final BigDecimal MIN_LONGITUDE =
+            BigDecimal.valueOf(-180);
+
+    private static final BigDecimal MAX_LONGITUDE =
+            BigDecimal.valueOf(180);
+
+    private static final CloseStatus SERVER_OVERLOADED =
+            new CloseStatus(1013, "Server overloaded");
+
+    private final GpsPulsePresenceService gpsPulsePresenceService;
     private final SessionManager sessionManager;
     private final GpsIngestionService ingestionService;
     private final ObjectMapper objectMapper;
     private final GpsActiveTrackingService gpsActiveTrackingService;
 
     /**
-     * Almacena el último instante de recepción aceptado
-     * por organización y placa.
-     * <p>
-     * Las entradas inactivas expiran después de 30 minutos.
+     * Control de frecuencia por seguimiento activo.
      */
-    private final Cache<String, Long> lastReceived = Caffeine.newBuilder()
-            .maximumSize(10_000)
-            .expireAfterAccess(30, TimeUnit.MINUTES)
-            .build();
+    private final Cache<Integer, Long> lastReceived =
+            Caffeine.newBuilder()
+                    .maximumSize(10_000)
+                    .expireAfterAccess(30, TimeUnit.MINUTES)
+                    .build();
 
     @Override
     public void afterConnectionEstablished(
@@ -80,7 +82,9 @@ public class GpsWebSocketHandler extends TextWebSocketHandler {
     }
 
     @Override
-    protected void handleTextMessage(WebSocketSession session, TextMessage message) throws Exception {
+    protected void handleTextMessage(
+            WebSocketSession session,
+            TextMessage message) throws Exception {
 
         GpsIdentity identity = identity(session);
 
@@ -94,73 +98,77 @@ public class GpsWebSocketHandler extends TextWebSocketHandler {
         GpsPulseDTO pulse;
 
         try {
-            pulse = objectMapper.readValue(message.getPayload(), GpsPulseDTO.class);
+
+            pulse = objectMapper.readValue(
+                    message.getPayload(),
+                    GpsPulseDTO.class
+            );
+
         } catch (Exception e) {
-            log.warn("GPS INVALID JSON | session={}", session.getId());
+
+            log.warn(
+                    "GPS INVALID JSON | session={}",
+                    session.getId()
+            );
+
             session.close(CloseStatus.BAD_DATA);
             return;
         }
 
         if (!isValid(pulse)) {
+
             log.warn(
-                    "GPS INVALID PULSE | session={} | payload={}",
-                    session.getId(),
-                    message.getPayload()
+                    "GPS INVALID PULSE | session={}",
+                    session.getId()
             );
+
             session.close(CloseStatus.BAD_DATA);
             return;
         }
 
         String plate = PlateUtils.normalize(pulse.plate());
 
-        ActiveGpsTracking tracking = gpsActiveTrackingService.getByPlate(
-                identity.orgId(),
-                plate
-        );
+        if (plate == null || plate.isBlank()) {
+            session.close(CloseStatus.BAD_DATA);
+            return;
+        }
+
+        ActiveGpsTracking tracking =
+                gpsActiveTrackingService.getByPlate(
+                        identity.orgId(),
+                        plate
+                );
 
         if (tracking == null) {
-            log.debug("GPS INACTIVE PLATE | plate={} | org={}",
-                    plate, identity.orgId());
-            return;
-        }
-        // Verificar que el viaje corresponda al transportista.
-//        if (tracking.carrierId() == null ||
-//                !tracking.carrierId().equals(identity.carrierId())) {
-//
-//            log.warn("GPS CARRIER MISMATCH | plate={} | carrier={}", plate, identity.carrierId());
-//            return;
-//        }
-
-        String key = identity.orgId() + ":" + plate;
-        long now = System.currentTimeMillis();
-
-        final boolean[] allowed = {false};
-
-        lastReceived.asMap().compute(key, (k, previous) -> {
-
-            if (previous == null || now - previous >= MIN_INTERVAL_MS) {
-
-                allowed[0] = true;
-                return now;
-            }
-
-            return previous;
-        });
-
-        if (!allowed[0]) {
-            log.debug(
-                    "GPS RATE LIMIT | plate={} | org={}",
-                    plate,
-                    identity.orgId()
-            );
             return;
         }
 
-        // El appointmentId se obtiene del viaje activo.
+        /*
+         * Actualizar la presencia GPS independientemente
+         * del filtro de frecuencia y persistencia.
+         */
+        gpsPulsePresenceService.register(tracking, pulse);
+
+        /*
+         * Limitar el procesamiento a un pulso cada
+         * tres segundos por seguimiento activo.
+         */
+        Integer trackingId = tracking.trackingId();
+
+        long now = System.nanoTime();
+
+        if (!allowPulse(trackingId, now)) {
+            return;
+        }
+
+        /*
+         * El appointmentId se obtiene del seguimiento activo,
+         * nunca del mensaje enviado por el proveedor.
+         */
         GpsPulseDTO enrichedPulse = new GpsPulseDTO(
                 pulse.messageId(),
                 pulse.imei(),
-                pulse.plate(),
+                plate,
                 pulse.latitude(),
                 pulse.longitude(),
                 pulse.instant(),
@@ -170,30 +178,44 @@ public class GpsWebSocketHandler extends TextWebSocketHandler {
                 pulse.additionalData()
         );
 
-        boolean accepted = ingestionService.enqueue(identity, enrichedPulse);
+        if (!ingestionService.enqueue(identity, enrichedPulse)) {
 
-        if (!accepted) {
+            lastReceived.asMap().remove(trackingId, now);
 
-            lastReceived.asMap().remove(key, now);
+            log.warn(
+                    "GPS QUEUE FULL | plate={} | org={}",
+                    plate,
+                    identity.orgId()
+            );
 
-            log.warn("GPS QUEUE FULL | plate={} | org={}", plate, identity.orgId());
-
-            session.close(new CloseStatus(1013, "Server overloaded"));
-            return;
+            session.close(SERVER_OVERLOADED);
         }
-
-        log.debug(
-                "GPS RECEIVED | plate={} | appointment={} | org={} | queueSize={}",
-                plate,
-                tracking.appointmentId(),
-                identity.orgId(),
-                ingestionService.getQueueSize()
-        );
     }
 
     /**
-     * Valida los campos mínimos necesarios para procesar
-     * y almacenar una ubicación GPS.
+     * Control de frecuencia atómico por seguimiento.
+     */
+    private boolean allowPulse(
+            Integer trackingId,
+            long now) {
+
+        var map = lastReceived.asMap();
+
+        Long previous = map.putIfAbsent(trackingId, now);
+
+        if (previous == null) {
+            return true;
+        }
+
+        if (now - previous < MIN_INTERVAL_NANOS) {
+            return false;
+        }
+
+        return map.replace(trackingId, previous, now);
+    }
+
+    /**
+     * Validación de los campos mínimos del pulso.
      */
     private boolean isValid(GpsPulseDTO pulse) {
 
@@ -207,28 +229,18 @@ public class GpsWebSocketHandler extends TextWebSocketHandler {
             return false;
         }
 
-        return pulse.latitude().compareTo(BigDecimal.valueOf(-90)) >= 0
-                && pulse.latitude().compareTo(BigDecimal.valueOf(90)) <= 0
-                && pulse.longitude().compareTo(BigDecimal.valueOf(-180)) >= 0
-                && pulse.longitude().compareTo(BigDecimal.valueOf(180)) <= 0;
+        return pulse.latitude().compareTo(MIN_LATITUDE) >= 0
+                && pulse.latitude().compareTo(MAX_LATITUDE) <= 0
+                && pulse.longitude().compareTo(MIN_LONGITUDE) >= 0
+                && pulse.longitude().compareTo(MAX_LONGITUDE) <= 0;
     }
 
-    /**
-     * Recupera la identidad validada durante el handshake.
-     */
     private GpsIdentity identity(WebSocketSession session) {
 
         return (GpsIdentity) session.getAttributes()
                 .get("gpsIdentity");
     }
 
-    /**
-     * Libera la sesión WebSocket.
-     * <p>
-     * No elimina el control de frecuencia de las placas,
-     * ya que podría haber otras conexiones enviando datos
-     * de los mismos vehículos.
-     */
     private void cleanup(WebSocketSession session) {
 
         sessionManager.remove(session.getId(), session);
