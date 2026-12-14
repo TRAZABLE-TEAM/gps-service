@@ -37,55 +37,56 @@ public class GpsMonitoringRepository {
                     t.counterparty ->> 'direction',
                     t.counterparty ->> 'targetRecord',
                     type.name,
-
+                
                     (cp.location ->> 'lat')::double precision,
                     (cp.location ->> 'lng')::double precision,
-
+                
                     (dp.location ->> 'lat')::double precision,
                     (dp.location ->> 'lng')::double precision,
-
+                
                     EXTRACT(EPOCH FROM (
                         bat.ts_created AT TIME ZONE 'UTC'
-                    ))
-
+                    )),
+                    bat.planned_polyline ->> 'duration' AS duration
+                
                 FROM bem_appointment_tracking bat
-
+                
                 INNER JOIN bem_appointment t
                     ON t.id = bat.appointment_id
                     AND t.org_id = bat.org_id
                     AND t.ts_deleted IS NULL
-
+                
                 INNER JOIN bem_type_appointment type
                     ON type.id = t.type_appointment_id
-
+                
                 INNER JOIN bem_appointment_unit_validations uv
                     ON uv.appointment_id = t.id
                     AND uv.ts_deleted IS NULL
                     AND uv.is_contracted IS TRUE
-
+                
                 LEFT JOIN bem_cat_driver cd
                     ON cd.id =
                         (uv.carrier_data ->> 'catDriverId')::integer
-
+                
                 INNER JOIN bem_cat_truck truck
                     ON truck.id =
                         (uv.carrier_data ->> 'catTruckId')::integer
                     AND truck.ts_deleted IS NULL
-
+                
                 INNER JOIN bem_cat_carrier carrier
                     ON carrier.id = truck.cat_carrier_id
                     AND carrier.ts_deleted IS NULL
-
+                
                 INNER JOIN bem_cat_plant cp
                     ON cp.id = t.cat_plant_id
                     AND cp.ts_deleted IS NULL
-
+                
                 LEFT JOIN bem_cat_plant dp
                     ON t.counterparty ->> 'targetRecord' = 'PLANTA'
                     AND dp.id =
                         (t.counterparty ->> 'targetId')::integer
                     AND dp.ts_deleted IS NULL
-
+                
                 WHERE bat.status = 'ACTIVE'
                   AND bat.ts_deleted IS NULL
                 """;
@@ -114,7 +115,8 @@ public class GpsMonitoringRepository {
                         decimal(row[14]),
                         decimal(row[15]),
                         decimal(row[16]),
-                        timestamp(row[17])
+                        timestamp(row[17]),
+                        (String) row[18]
                 ))
                 .toList();
     }
@@ -139,35 +141,35 @@ public class GpsMonitoringRepository {
                     EXTRACT(EPOCH FROM (
                         gps.instant AT TIME ZONE 'UTC'
                     ))
-
+                
                 FROM bem_appointment_tracking bat
-
+                
                 INNER JOIN bem_appointment a
                     ON a.id = bat.appointment_id
                     AND a.org_id = bat.org_id
                     AND a.ts_deleted IS NULL
-
+                
                 INNER JOIN LATERAL (
-
+                
                     SELECT
                         g.latitude,
                         g.longitude,
                         g.instant
-
+                
                     FROM bem_gps_tracking g
-
+                
                     WHERE g.appointment_id = bat.appointment_id
                       AND g.ts_deleted IS NULL
                       AND g.latitude IS NOT NULL
                       AND g.longitude IS NOT NULL
                       AND g.instant >= bat.ts_created
-
+                
                     ORDER BY g.instant DESC, g.id DESC
-
+                
                     LIMIT 1
-
+                
                 ) gps ON TRUE
-
+                
                 WHERE bat.id IN (:trackingIds)
                   AND bat.status = 'ACTIVE'
                   AND bat.ts_deleted IS NULL
@@ -217,9 +219,9 @@ public class GpsMonitoringRepository {
         return value == null
                 ? null
                 : new Timestamp(
-                        Math.round(
-                                ((Number) value).doubleValue() * 1000
-                        )
-                );
+                Math.round(
+                        ((Number) value).doubleValue() * 1000
+                )
+        );
     }
 }

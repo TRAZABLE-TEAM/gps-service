@@ -1,7 +1,6 @@
 package mx.trazable.gps.service;
 
 
-
 import jakarta.annotation.PostConstruct;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -39,6 +38,24 @@ public class GpsMonitoringService {
 
     private final AtomicReference<Map<Integer, OrganizationSnapshot>>
             snapshots = new AtomicReference<>(Map.of());
+
+    private Timestamp calculateEstimatedArrival(Timestamp tsCreated, String duration) {
+
+        if (tsCreated == null || duration == null || duration.isBlank())
+            return null;
+
+        try {
+
+            var travelDuration = java.time.Duration.parse("PT" + duration.toUpperCase(java.util.Locale.ROOT));
+
+            if (travelDuration.isNegative())
+                return null;
+
+            return Timestamp.from(tsCreated.toInstant().plus(travelDuration));
+        } catch (RuntimeException e) {
+            return null;
+        }
+    }
 
     /**
      * Caché de cálculos geográficos.
@@ -524,7 +541,11 @@ public class GpsMonitoringService {
                 progress.percentage(),
                 progress.remainingDistance(),
                 item.tsCreated(),
-                tsLastPulse
+                tsLastPulse,
+                calculateEstimatedArrival(
+                        item.tsCreated(),
+                        item.duration()
+                )
         );
     }
 
@@ -610,7 +631,7 @@ public class GpsMonitoringService {
         double progress = (
                 1.0 - (
                         (remainingDistance - radiusMeters)
-                        / (initialDistance - radiusMeters)
+                                / (initialDistance - radiusMeters)
                 )
         ) * 100.0;
 
@@ -627,9 +648,9 @@ public class GpsMonitoringService {
         return timestamp == null
                 ? Long.MAX_VALUE
                 : Math.max(
-                        0,
-                        (now - timestamp.getTime()) / 1000
-                );
+                0,
+                (now - timestamp.getTime()) / 1000
+        );
     }
 
     private boolean validCoordinates(
@@ -656,12 +677,14 @@ public class GpsMonitoringService {
             String normalizedPlate,
             double initialDistance,
             boolean validDestination
-    ) {}
+    ) {
+    }
 
     private record OrganizationSnapshot(
             List<GpsMonitoringDTO> asc,
             List<GpsMonitoringDTO> desc
-    ) {}
+    ) {
+    }
 
     private record ProgressState(
             double latitude,

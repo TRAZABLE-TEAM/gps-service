@@ -19,5 +19,6 @@ public record GpsMonitoringDTO(
         double progressPercentage,
         Double remainingDistanceMeters,
         Timestamp tsCreated,
-        Timestamp tsLastPulse
-) {}
+        Timestamp tsLastPulse,
+        Timestamp tsEstimatedArrival) {
+}

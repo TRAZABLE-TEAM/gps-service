@@ -21,5 +21,7 @@ public record GpsMonitoringAppointment(
         Double originLng,
         Double destinationLat,
         Double destinationLng,
-        Timestamp tsCreated
-) {}
+        Timestamp tsCreated,
+        String duration
+) {
+}
