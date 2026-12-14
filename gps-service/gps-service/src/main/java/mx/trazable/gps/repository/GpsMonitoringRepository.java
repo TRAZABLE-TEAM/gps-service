@@ -45,7 +45,7 @@ public class GpsMonitoringRepository {
                     (dp.location ->> 'lng')::double precision,
                 
                     EXTRACT(EPOCH FROM (
-                        bat.ts_created AT TIME ZONE 'UTC'
+                        bat.ts_created AT TIME ZONE 'America/Mexico_City'
                     )),
                     bat.planned_polyline ->> 'duration' AS duration
                 
