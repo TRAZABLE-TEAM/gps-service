@@ -315,6 +315,11 @@ public class GpsMonitoringService {
                 ? null
                 : PlateUtils.normalize(filter.plate());
 
+        String freightNo = filter.freightNo() == null ||
+                filter.freightNo().isBlank()
+                ? null
+                : filter.freightNo().trim();
+
         /*
          * Si no existen filtros, podemos paginar directamente
          * sin recorrer todas las citas de la organización.
@@ -323,7 +328,8 @@ public class GpsMonitoringService {
                 filter.appointmentId() == null &&
                 filter.carrierId() == null &&
                 filter.hasPulse() == null &&
-                plate == null) {
+                plate == null &&
+                freightNo == null) {
 
             return paginate(source, filter);
         }
@@ -338,7 +344,7 @@ public class GpsMonitoringService {
 
         for (GpsMonitoringDTO item : source) {
 
-            if (!matches(item, filter, plate)) {
+            if (!matches(item, filter, plate, freightNo)) {
                 continue;
             }
 
@@ -404,7 +410,8 @@ public class GpsMonitoringService {
     private boolean matches(
             GpsMonitoringDTO item,
             GpsMonitoringFilter filter,
-            String plate) {
+            String plate,
+            String freightNo) {
 
         return (filter.plantId() == null ||
                 Objects.equals(
@@ -429,7 +436,11 @@ public class GpsMonitoringService {
 
                 && (plate == null ||
                 (item.plate() != null &&
-                        item.plate().contains(plate)));
+                        item.plate().contains(plate)))
+
+                && (freightNo == null ||
+                (item.freightNo() != null &&
+                        item.freightNo().contains(freightNo)));
     }
 
     /**
@@ -534,6 +545,7 @@ public class GpsMonitoringService {
                 item.origin(),
                 item.destination(),
                 item.direction(),
+                item.freightNo(), // NUEVO
                 item.destinationType(),
                 item.appointmentType(),
                 gpsStatus,

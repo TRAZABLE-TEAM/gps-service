@@ -12,6 +12,7 @@ public record GpsMonitoringDTO(
         String origin,
         String destination,
         String direction,
+        String freightNo,
         String destinationType,
         String appointmentType,
         boolean gpsStatus,

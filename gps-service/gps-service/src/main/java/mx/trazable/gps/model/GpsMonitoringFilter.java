@@ -8,7 +8,9 @@ public record GpsMonitoringFilter(
         String order,
         String plate,
         Integer appointmentId,
-        Integer carrierId
+        Integer carrierId,
+        String freightNo
+
 ) {
 
     public GpsMonitoringFilter {

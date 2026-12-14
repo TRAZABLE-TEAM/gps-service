@@ -35,6 +35,7 @@ public class GpsMonitoringRepository {
                     cp.name,
                     t.counterparty ->> 'targetName',
                     t.counterparty ->> 'direction',
+                    uv.order_data ->> 'freightNo',
                     t.counterparty ->> 'targetRecord',
                     type.name,
                 
@@ -111,12 +112,13 @@ public class GpsMonitoringRepository {
                         (String) row[10],
                         (String) row[11],
                         (String) row[12],
-                        decimal(row[13]),
+                        (String) row[13],
                         decimal(row[14]),
                         decimal(row[15]),
                         decimal(row[16]),
-                        timestamp(row[17]),
-                        (String) row[18]
+                        decimal(row[17]),
+                        timestamp(row[18]),
+                        (String) row[19]
                 ))
                 .toList();
     }

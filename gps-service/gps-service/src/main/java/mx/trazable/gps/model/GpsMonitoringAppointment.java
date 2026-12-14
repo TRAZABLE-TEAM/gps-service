@@ -15,6 +15,7 @@ public record GpsMonitoringAppointment(
         String origin,
         String destination,
         String direction,
+        String freightNo,
         String destinationType,
         String appointmentType,
         Double originLat,
